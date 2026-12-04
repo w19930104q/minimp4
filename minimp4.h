@@ -54,10 +54,13 @@ extern "C" {
 #define MP4D_AV1_SUPPORTED        1
 #define MP4D_TIMESTAMPS_SUPPORTED 1
 
-// Enable TrackFragmentBaseMediaDecodeTimeBox support
-// Can be overridden at build time (-DMP4D_TFDT_SUPPORT=1).
+// Enable TrackFragmentBaseMediaDecodeTimeBox support.
+// On by default: in fragmentation mode each moof carries a tfdt with the
+// per-track accumulated decode time, so every track keeps a continuous
+// time base and each fragment can be interpreted independently.
+// Can be overridden at build time (-DMP4D_TFDT_SUPPORT=0).
 #ifndef MP4D_TFDT_SUPPORT
-#define MP4D_TFDT_SUPPORT         0
+#define MP4D_TFDT_SUPPORT         1
 #endif
 
 /************************************************************************/
@@ -1216,18 +1219,22 @@ int MP4E_put_sample(MP4E_mux_t *mux, int track_num, const void *data, int data_b
 
     if (mux->enable_fragmentation)
     {
+        // Effective sample duration, same fallback as add_sample_descriptor():
+        // keeps the accumulated decode time in sync with the durations
+        // actually written to tfhd/trun.
+        int sample_duration = duration ? duration : (int)tr->info.default_duration;
         #if MP4D_TFDT_SUPPORT
         // Correct for variable sample durations, unlike fragments_count * duration.
         uint64_t timestamp = tr->fragment_duration_sum;
         #endif
-        tr->fragment_duration_sum += (uint64_t)duration;
+        tr->fragment_duration_sum += (uint64_t)sample_duration;
         if (!mux->fragments_count++)
             ERR(mp4e_flush_index(mux)); // write file headers before 1st sample
         // write MOOF + MDAT + sample data
         #if MP4D_TFDT_SUPPORT
-        ERR(mp4e_write_fragment_header(mux, track_num, data_bytes, duration, kind, timestamp));
+        ERR(mp4e_write_fragment_header(mux, track_num, data_bytes, sample_duration, kind, timestamp));
         #else
-        ERR(mp4e_write_fragment_header(mux, track_num, data_bytes, duration, kind));
+        ERR(mp4e_write_fragment_header(mux, track_num, data_bytes, sample_duration, kind));
         #endif
         // write MDAT box for each sample
         ERR(mp4e_write_mdat_box(mux, data_bytes + 8));

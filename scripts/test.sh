@@ -100,9 +100,18 @@ fi
 rm -f out.av1.obu
 }
 
+test_tfdt() {
+cc -O2 test_tfdt_vfr.c -o test_tfdt_vfr
+./test_tfdt_vfr || exit 1
+cc -O2 test_tfdt_dual_track.c -o test_tfdt_dual_track
+./test_tfdt_dual_track || exit 1
+rm -f test_tfdt_vfr test_tfdt_dual_track
+}
+
 test_executable ./minimp4_x86
 test_malformed ./minimp4_x86
 test_av1 ./minimp4_x86
+test_tfdt
 test_executable "qemu-arm ./minimp4_arm_gcc"
 test_malformed "qemu-arm ./minimp4_arm_gcc"
 test_av1 "qemu-arm ./minimp4_arm_gcc"
