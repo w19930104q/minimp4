@@ -100,9 +100,31 @@ fi
 rm -f out.av1.obu
 }
 
+test_short_write() {
+cc -O2 -std=gnu11 test_short_write.c -o test_short_write || exit 1
+./test_short_write || exit 1
+
+# The C test compares structures and bytes; verify the requested
+# short-write/full-write hash comparison independently as well.
+for mode in default sequential fragmented
+do
+    full_hash=$(sha256sum "/tmp/minimp4_short_write_${mode}_full.mp4" | cut -d' ' -f1)
+    short_hash=$(sha256sum "/tmp/minimp4_short_write_${mode}_short-progress.mp4" | cut -d' ' -f1)
+    chunk_hash=$(sha256sum "/tmp/minimp4_short_write_${mode}_legacy-chunk.mp4" | cut -d' ' -f1)
+    if [ "$full_hash" != "$short_hash" ] || [ "$full_hash" != "$chunk_hash" ]; then
+        echo "short write hash mismatch for $mode"
+        exit 1
+    fi
+    echo "short write hash ok: $mode $full_hash"
+done
+
+rm -f test_short_write
+}
+
 test_executable ./minimp4_x86
 test_malformed ./minimp4_x86
 test_av1 ./minimp4_x86
+test_short_write
 test_executable "qemu-arm ./minimp4_arm_gcc"
 test_malformed "qemu-arm ./minimp4_arm_gcc"
 test_av1 "qemu-arm ./minimp4_arm_gcc"

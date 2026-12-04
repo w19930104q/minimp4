@@ -521,6 +521,44 @@ void MP4D_printf_info(const MP4D_demux_t *mp4);
 MP4E_mux_t *MP4E_open(int sequential_mode_flag, int enable_fragmentation, void *token,
     int (*write_callback)(int64_t offset, const void *buffer, size_t size, void *token));
 
+/*
+*   Open with a legacy status-only callback and packetize every callback
+*   request, including the initial ftyp write. packet_size must be the
+*   largest buffer the upload callback accepts in one call.
+*/
+MP4E_mux_t *MP4E_open_packet(int sequential_mode_flag, int enable_fragmentation, void *token,
+    int (*write_callback)(int64_t offset, const void *buffer, size_t size, void *token),
+    size_t packet_size);
+
+/*
+*   Progress-aware write callback. Unlike the legacy callback, its return
+*   value is the number of bytes consumed from this call. A positive value
+*   smaller than size is a short write; MP4E writes the remaining bytes at
+*   offset + consumed with the same buffer advanced by consumed. A negative
+*   value is a fatal write error. Returning zero is treated as no progress
+*   and fails the write to avoid an infinite retry loop.
+*/
+typedef int64_t (*MP4E_write_progress_callback)(int64_t offset, const void *buffer,
+                                               size_t size, void *token);
+
+/*
+*   Open a muxer with a progress-aware callback. packet_size optionally caps
+*   each callback request. Use zero to pass the complete logical write and
+*   let the callback report short writes itself.
+*/
+MP4E_mux_t *MP4E_open_ex(int sequential_mode_flag, int enable_fragmentation, void *token,
+    MP4E_write_progress_callback write_callback, size_t packet_size);
+
+/*
+*   Cap the size of each legacy callback request. This is useful when the
+*   upload endpoint accepts only a fixed packet size: MP4E packetizes a box
+*   or sample and advances the file position only after each packet is
+*   accepted. Call MP4E_open_packet() when the initial ftyp write also needs
+*   packetization; this setter changes the limit after the muxer is open.
+*   Zero (the default) preserves the original one-call-per-write behavior.
+*/
+int MP4E_set_write_packet_size(MP4E_mux_t *mux, size_t packet_size);
+
 /**
 *   Add new track
 *   The track_data parameter does not referred by the multiplexer after function
@@ -812,12 +850,15 @@ typedef struct MP4E_mux_tag
 
     int64_t write_pos;
     int (*write_callback)(int64_t offset, const void *buffer, size_t size, void *token);
+    MP4E_write_progress_callback write_progress_callback;
+    size_t write_packet_size;
     void *token;
     char *text_comment;
 
     int sequential_mode_flag;
     int enable_fragmentation; // flag, indicating streaming-friendly 'fragmentation' mode
     int fragments_count;      // # of fragments in 'fragmentation' mode
+    int moov_written;         // streaming moov header has been committed before the first fragment
 
 } MP4E_mux_t;
 
@@ -855,6 +896,54 @@ static const unsigned char box_ftyp[] = {
 #define ATOM_FULL(x, flag)  ATOM(x); WRITE_4(flag);
 
 #define ERR(func) { int err = func; if (err) return err; }
+
+/*
+* Write one logical box/sample region. The caller advances mux->write_pos
+* only after this returns success, so a failed or partial transfer never
+* moves the multiplexer's logical boundary past unconfirmed bytes.
+*
+* Progress callbacks report how many bytes their endpoint accepted. The
+* loop then calls the callback again with offset + done and the remaining
+* pointer. Legacy callbacks keep the original zero-means-complete contract;
+* write_packet_size splits those calls into fixed-size packets.
+*/
+static int mp4e_write_all(MP4E_mux_t *mux, int64_t offset, const void *buffer, size_t size)
+{
+    const unsigned char *data = (const unsigned char *)buffer;
+    size_t done = 0;
+
+    while (done < size)
+    {
+        size_t request = size - done;
+        int64_t consumed;
+        int callback_err;
+
+        if (mux->write_packet_size && request > mux->write_packet_size)
+            request = mux->write_packet_size;
+
+        if (mux->write_progress_callback)
+        {
+            consumed = mux->write_progress_callback(offset + (int64_t)done,
+                                                    data + done, request,
+                                                    mux->token);
+            if (consumed < 0)
+                return (int)consumed;
+            if ((uint64_t)consumed == 0 || (uint64_t)consumed > request)
+                return MP4E_STATUS_FILE_WRITE_ERROR;
+            done += (size_t)consumed;
+        }
+        else
+        {
+            callback_err = mux->write_callback(offset + (int64_t)done,
+                                                data + done, request,
+                                                mux->token);
+            if (callback_err)
+                return callback_err;
+            done += request;
+        }
+    }
+    return MP4E_STATUS_OK;
+}
 
 /**
     Allocate vector with given size, return 1 on success, 0 on fail
@@ -928,25 +1017,35 @@ static unsigned char *minimp4_vector_put(minimp4_vector_t *h, const void *buf, i
 *   Allocates and initialize mp4 multiplexer
 *   return multiplexor handle on success; NULL on failure
 */
-MP4E_mux_t *MP4E_open(int sequential_mode_flag, int enable_fragmentation, void *token,
-    int (*write_callback)(int64_t offset, const void *buffer, size_t size, void *token))
+static MP4E_mux_t *mp4e_open_internal(int sequential_mode_flag, int enable_fragmentation,
+    void *token, int (*write_callback)(int64_t offset, const void *buffer, size_t size, void *token),
+    MP4E_write_progress_callback write_progress_callback, size_t write_packet_size)
 {
-    if (write_callback(0, box_ftyp, sizeof(box_ftyp), token)) // Write fixed header: 'ftyp' box
-        return 0;
     MP4E_mux_t *mux = (MP4E_mux_t*)malloc(sizeof(MP4E_mux_t));
     if (!mux)
         return mux;
+    memset(mux, 0, sizeof(*mux));
     mux->sequential_mode_flag = sequential_mode_flag || enable_fragmentation;
     mux->enable_fragmentation = enable_fragmentation;
     mux->fragments_count = 0;
     mux->write_callback = write_callback;
+    mux->write_progress_callback = write_progress_callback;
+    mux->write_packet_size = write_packet_size;
     mux->token = token;
     mux->text_comment = NULL;
+    mux->write_pos = 0;
+
+    // Write fixed header: 'ftyp' box.
+    if (mp4e_write_all(mux, 0, box_ftyp, sizeof(box_ftyp)))
+    {
+        free(mux);
+        return NULL;
+    }
     mux->write_pos = sizeof(box_ftyp);
 
     if (!mux->sequential_mode_flag)
     {   // Write filler, which would be updated later
-        if (mux->write_callback(mux->write_pos, box_ftyp, 8, mux->token))
+        if (mp4e_write_all(mux, mux->write_pos, box_ftyp, 8))
         {
             free(mux);
             return 0;
@@ -955,6 +1054,38 @@ MP4E_mux_t *MP4E_open(int sequential_mode_flag, int enable_fragmentation, void *
     }
     minimp4_vector_init(&mux->tracks, 2*sizeof(track_t));
     return mux;
+}
+
+MP4E_mux_t *MP4E_open(int sequential_mode_flag, int enable_fragmentation, void *token,
+    int (*write_callback)(int64_t offset, const void *buffer, size_t size, void *token))
+{
+    return mp4e_open_internal(sequential_mode_flag, enable_fragmentation, token,
+                              write_callback, NULL, 0);
+}
+
+MP4E_mux_t *MP4E_open_packet(int sequential_mode_flag, int enable_fragmentation, void *token,
+    int (*write_callback)(int64_t offset, const void *buffer, size_t size, void *token),
+    size_t packet_size)
+{
+    return mp4e_open_internal(sequential_mode_flag, enable_fragmentation, token,
+                              write_callback, NULL, packet_size);
+}
+
+MP4E_mux_t *MP4E_open_ex(int sequential_mode_flag, int enable_fragmentation, void *token,
+    MP4E_write_progress_callback write_callback, size_t packet_size)
+{
+    if (!write_callback)
+        return NULL;
+    return mp4e_open_internal(sequential_mode_flag, enable_fragmentation, token,
+                              NULL, write_callback, packet_size);
+}
+
+int MP4E_set_write_packet_size(MP4E_mux_t *mux, size_t packet_size)
+{
+    if (!mux)
+        return MP4E_STATUS_BAD_ARGUMENTS;
+    mux->write_packet_size = packet_size;
+    return MP4E_STATUS_OK;
 }
 
 /**
@@ -1059,7 +1190,10 @@ static int write_pending_data(MP4E_mux_t *mux, track_t *tr)
     if (tr->pending_sample.bytes > 0 && tr->smpl.bytes >= sizeof(sample_t))
     {
         // Complete pending sample
-        sample_t *smpl_desc;
+        sample_t *smpl_desc = (sample_t*)((unsigned char*)tr->smpl.data + tr->smpl.bytes) - 1;
+        sample_t saved_desc = *smpl_desc;
+        int64_t saved_write_pos = mux->write_pos;
+        int err;
         unsigned char base[8], *p = base;
 
         assert(mux->sequential_mode_flag);
@@ -1068,16 +1202,29 @@ static int write_pending_data(MP4E_mux_t *mux, track_t *tr)
         assert(mux->sequential_mode_flag);      // Separate atom needed for sequential_mode only
         WRITE_4(tr->pending_sample.bytes + 8);
         WRITE_4(BOX_mdat);
-        ERR(mux->write_callback(mux->write_pos, base, p - base, mux->token));
+        err = mp4e_write_all(mux, mux->write_pos, base, (size_t)(p - base));
+        if (err)
+        {
+            mux->write_pos = saved_write_pos;
+            return err;
+        }
         mux->write_pos += p - base;
 
         // Update sample descriptor with size and offset
-        smpl_desc = ((sample_t*)minimp4_vector_alloc_tail(&tr->smpl, 0)) - 1;
         smpl_desc->size = tr->pending_sample.bytes;
         smpl_desc->offset = (boxsize_t)mux->write_pos;
 
         // Write data
-        ERR(mux->write_callback(mux->write_pos, tr->pending_sample.data, tr->pending_sample.bytes, mux->token));
+        err = mp4e_write_all(mux, mux->write_pos, tr->pending_sample.data,
+                             tr->pending_sample.bytes);
+        if (err)
+        {
+            // Keep the pending sample and descriptor state so the same
+            // operation can be retried without another sample or mdat box.
+            mux->write_pos = saved_write_pos;
+            *smpl_desc = saved_desc;
+            return err;
+        }
         mux->write_pos += tr->pending_sample.bytes;
 
         // reset buffer
@@ -1189,8 +1336,12 @@ static int mp4e_write_fragment_header(MP4E_mux_t *mux, int track_num, int data_b
     END_ATOM
     WR4(pdata_offset, (p - base) + 8);
 
-    ERR(mux->write_callback(mux->write_pos, base, p - base, mux->token));
-    mux->write_pos += p - base;
+    {
+        int err = mp4e_write_all(mux, mux->write_pos, base, (size_t)(p - base));
+        if (err)
+            return err;
+        mux->write_pos += p - base;
+    }
     return MP4E_STATUS_OK;
 }
 
@@ -1199,8 +1350,12 @@ static int mp4e_write_mdat_box(MP4E_mux_t *mux, uint32_t size)
     unsigned char base[8], *p = base;
     WRITE_4(size);
     WRITE_4(BOX_mdat);
-    ERR(mux->write_callback(mux->write_pos, base, p - base, mux->token));
-    mux->write_pos += p - base;
+    {
+        int err = mp4e_write_all(mux, mux->write_pos, base, (size_t)(p - base));
+        if (err)
+            return err;
+        mux->write_pos += p - base;
+    }
     return MP4E_STATUS_OK;
 }
 
@@ -1210,48 +1365,84 @@ static int mp4e_write_mdat_box(MP4E_mux_t *mux, uint32_t size)
 int MP4E_put_sample(MP4E_mux_t *mux, int track_num, const void *data, int data_bytes, int duration, int kind)
 {
     track_t *tr;
+    int err;
     if (!mux || !data)
         return MP4E_STATUS_BAD_ARGUMENTS;
     tr = ((track_t*)mux->tracks.data) + track_num;
 
     if (mux->enable_fragmentation)
     {
+        int64_t fragment_start_pos = mux->write_pos;
+        int saved_fragments_count = mux->fragments_count;
+        int saved_moov_written = mux->moov_written;
+        uint64_t saved_fragment_duration_sum = tr->fragment_duration_sum;
         #if MP4D_TFDT_SUPPORT
         // Correct for variable sample durations, unlike fragments_count * duration.
         uint64_t timestamp = tr->fragment_duration_sum;
         #endif
-        tr->fragment_duration_sum += (uint64_t)duration;
-        if (!mux->fragments_count++)
-            ERR(mp4e_flush_index(mux)); // write file headers before 1st sample
+
+        if (mux->fragments_count == 0 && !mux->moov_written)
+        {
+            err = mp4e_flush_index(mux); // write file headers before 1st sample
+            if (err)
+            {
+                mux->write_pos = fragment_start_pos;
+                return err;
+            }
+            mux->moov_written = 1;
+        }
+        mux->fragments_count = saved_fragments_count + 1;
+
         // write MOOF + MDAT + sample data
         #if MP4D_TFDT_SUPPORT
-        ERR(mp4e_write_fragment_header(mux, track_num, data_bytes, duration, kind, timestamp));
+        err = mp4e_write_fragment_header(mux, track_num, data_bytes, duration, kind, timestamp);
         #else
-        ERR(mp4e_write_fragment_header(mux, track_num, data_bytes, duration, kind));
+        err = mp4e_write_fragment_header(mux, track_num, data_bytes, duration, kind);
         #endif
+        if (err)
+            goto fragment_write_failed;
         // write MDAT box for each sample
-        ERR(mp4e_write_mdat_box(mux, data_bytes + 8));
-        ERR(mux->write_callback(mux->write_pos, data, data_bytes, mux->token));
+        err = mp4e_write_mdat_box(mux, (uint32_t)(data_bytes + 8));
+        if (err)
+            goto fragment_write_failed;
+        err = mp4e_write_all(mux, mux->write_pos, data, (size_t)data_bytes);
+        if (err)
+            goto fragment_write_failed;
         mux->write_pos += data_bytes;
+        tr->fragment_duration_sum += (uint64_t)duration;
         return MP4E_STATUS_OK;
+
+fragment_write_failed:
+        // Roll the whole fragment back to its starting boundary. Retrying the
+        // same sample rebuilds one moof/mdat/sample sequence instead of
+        // appending a second fragment after a partial one.
+        mux->write_pos = fragment_start_pos;
+        mux->fragments_count = saved_fragments_count;
+        mux->moov_written = saved_moov_written;
+        tr->fragment_duration_sum = saved_fragment_duration_sum;
+        return err;
     }
+
+    size_t saved_sample_bytes = tr->smpl.bytes;
+    sample_t *continuation_desc = NULL;
 
     if (kind != MP4E_SAMPLE_CONTINUATION)
     {
         if (mux->sequential_mode_flag)
-            ERR(write_pending_data(mux, tr));
+        {
+            err = write_pending_data(mux, tr);
+            if (err)
+                return err;
+        }
         if (!add_sample_descriptor(mux, tr, data_bytes, duration, kind))
             return MP4E_STATUS_NO_MEMORY;
     } else
     {
         if (!mux->sequential_mode_flag)
         {
-            sample_t *smpl_desc;
             if (tr->smpl.bytes < sizeof(sample_t))
                 return MP4E_STATUS_NO_MEMORY; // write continuation, but there are no samples in the index
-            // Accumulate size of the continuation in the sample descriptor
-            smpl_desc = (sample_t*)(tr->smpl.data + tr->smpl.bytes) - 1;
-            smpl_desc->size += data_bytes;
+            continuation_desc = (sample_t*)(tr->smpl.data + tr->smpl.bytes) - 1;
         }
     }
 
@@ -1261,8 +1452,18 @@ int MP4E_put_sample(MP4E_mux_t *mux, int track_num, const void *data, int data_b
             return MP4E_STATUS_NO_MEMORY;
     } else
     {
-        ERR(mux->write_callback(mux->write_pos, data, data_bytes, mux->token));
+        int64_t saved_write_pos = mux->write_pos;
+        err = mp4e_write_all(mux, mux->write_pos, data, (size_t)data_bytes);
+        if (err)
+        {
+            mux->write_pos = saved_write_pos;
+            if (kind != MP4E_SAMPLE_CONTINUATION)
+                tr->smpl.bytes = saved_sample_bytes;
+            return err;
+        }
         mux->write_pos += data_bytes;
+        if (kind == MP4E_SAMPLE_CONTINUATION)
+            continuation_desc->size += (unsigned)data_bytes;
     }
     return MP4E_STATUS_OK;
 }
@@ -1377,7 +1578,15 @@ static int mp4e_flush_index(MP4E_mux_t *mux)
             WRITE_4(size - 8);
             WRITE_4(BOX_mdat);
         }
-        ERR(mux->write_callback(sizeof(box_ftyp), base, p - base, mux->token));
+        {
+            int patch_err = mp4e_write_all(mux, (int64_t)sizeof(box_ftyp), base,
+                                           (size_t)(p - base));
+            if (patch_err)
+            {
+                free(base);
+                return patch_err;
+            }
+        }
         p = base;
     }
 
@@ -1899,10 +2108,15 @@ static int mp4e_flush_index(MP4E_mux_t *mux)
 
     assert((unsigned)(p - base) <= index_bytes);
 
-    err = mux->write_callback(mux->write_pos, base, p - base, mux->token);
-    mux->write_pos += p - base;
-    free(base);
-    return err;
+    err = mp4e_write_all(mux, mux->write_pos, base, (size_t)(p - base));
+    {
+        size_t index_written = (size_t)(p - base);
+        free(base);
+        if (err)
+            return err;
+        mux->write_pos += (int64_t)index_written;
+    }
+    return MP4E_STATUS_OK;
 }
 
 int MP4E_close(MP4E_mux_t *mux)
